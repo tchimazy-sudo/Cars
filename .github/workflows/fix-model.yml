@@ -1,0 +1,141 @@
+name: Fix monster wheels and Godot zip
+on: workflow_dispatch
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: pip install numpy pillow
+      - name: Unzip car
+        run: |
+          unzip -o car_monster.zip
+          if [ ! -f car_monster.glb ]; then f=$(find . -name '*.glb' | head -1); cp "$f" car_monster.glb; fi
+          ls -lh car_monster.glb
+      - name: Split wheels from body
+        run: |
+          cat > split.py <<'PY'
+          import json, io
+          import numpy as np
+          from PIL import Image
+          data=open('car_monster.glb','rb').read()
+          clen=int.from_bytes(data[12:16],'little')
+          js=json.loads(data[20:20+clen])
+          base=20+clen+8
+          def get(acc,dtype,cols):
+              a=js['accessors'][acc]; bv=js['bufferViews'][a['bufferView']]
+              off=base+bv.get('byteOffset',0)+a.get('byteOffset',0)
+              return np.frombuffer(data,dtype=dtype,count=a['count']*cols,offset=off).reshape(-1,cols).copy()
+          prim=js['meshes'][0]['primitives'][0]
+          pos=get(prim['attributes']['POSITION'],'<f4',3)
+          uv=get(prim['attributes']['TEXCOORD_0'],'<f4',2)
+          nor=get(prim['attributes']['NORMAL'],'<f4',3)
+          idx=get(prim['indices'],'<u4',1).flatten().reshape(-1,3)
+          cent=pos[idx].mean(axis=1)
+          centers={'Wheel_FL':(0.61,-0.35,0.48),'Wheel_FR':(0.61,-0.35,-0.48),'Wheel_RL':(-0.61,-0.35,0.48),'Wheel_RR':(-0.61,-0.35,-0.48)}
+          labels=np.full(len(idx),'Body',dtype=object)
+          for name,(cx,cy,cz) in centers.items():
+              d=np.sqrt((cent[:,0]-cx)**2+(cent[:,1]-cy)**2)
+              m=(d<0.34)&(np.abs(cent[:,2])>0.27)&(np.sign(cent[:,2])==np.sign(cz))
+              labels[m]=name
+          im=js['images'][0]; bv=js['bufferViews'][im['bufferView']]
+          raw=data[base+bv.get('byteOffset',0):base+bv.get('byteOffset',0)+bv['byteLength']]
+          img=Image.open(io.BytesIO(raw)).convert('RGB'); img.thumbnail((1024,1024))
+          buf=io.BytesIO(); img.save(buf,'JPEG',quality=82); tex=buf.getvalue()
+          parts=[('Body',(0,0,0))]+[(k,v) for k,v in centers.items()]
+          blob=bytearray(); views=[]; accessors=[]; meshes=[]; nodes=[]
+          def add(raw,target=None):
+              while len(blob)%4: blob.append(0)
+              off=len(blob); blob.extend(raw)
+              v={'buffer':0,'byteOffset':off,'byteLength':len(raw)}
+              if target: v['target']=target
+              views.append(v); return len(views)-1
+          for name,center in parts:
+              faces=idx[labels==name]
+              used,remap=np.unique(faces,return_inverse=True)
+              p=pos[used]-np.array(center,dtype=np.float32)
+              f=remap.reshape(-1,3).astype(np.uint32)
+              print(name,len(f),'tris')
+              pv=add(p.astype('<f4').tobytes(),34962)
+              nv=add(nor[used].astype('<f4').tobytes(),34962)
+              tv=add(uv[used].astype('<f4').tobytes(),34962)
+              iv=add(f.astype('<u4').tobytes(),34963)
+              accessors += [
+                {'bufferView':pv,'componentType':5126,'count':len(p),'type':'VEC3','min':p.min(0).tolist(),'max':p.max(0).tolist()},
+                {'bufferView':nv,'componentType':5126,'count':len(p),'type':'VEC3'},
+                {'bufferView':tv,'componentType':5126,'count':len(p),'type':'VEC2'},
+                {'bufferView':iv,'componentType':5125,'count':f.size,'type':'SCALAR'}]
+              a=len(accessors)-4
+              meshes.append({'name':name,'primitives':[{'attributes':{'POSITION':a,'NORMAL':a+1,'TEXCOORD_0':a+2},'indices':a+3,'material':0}]})
+              nodes.append({'name':name,'mesh':len(meshes)-1,'translation':list(center)})
+          texview=add(tex)
+          out={'asset':{'version':'2.0','generator':'github-wheel-split'},'scene':0,'scenes':[{'nodes':list(range(len(nodes)))}],'nodes':nodes,'meshes':meshes,'materials':[{'pbrMetallicRoughness':{'baseColorTexture':{'index':0},'metallicFactor':0.1,'roughnessFactor':0.6},'doubleSided':True}],'textures':[{'source':0}],'images':[{'mimeType':'image/jpeg','bufferView':texview}],'accessors':accessors,'bufferViews':views,'buffers':[{'byteLength':len(blob)}]}
+          jb=json.dumps(out).encode()
+          while len(jb)%4: jb+=b' '
+          while len(blob)%4: blob.append(0)
+          total=12+8+len(jb)+8+len(blob)
+          with open('split.glb','wb') as fh:
+              fh.write(b'glTF'+(2).to_bytes(4,'little')+total.to_bytes(4,'little'))
+              fh.write(len(jb).to_bytes(4,'little')+b'JSON'+jb)
+              fh.write(len(blob).to_bytes(4,'little')+b'BIN\x00'+blob)
+          PY
+          python split.py
+          mkdir -p TINY_RC_GODOT/assets/models TINY_RC_GODOT/scenes TINY_RC_GODOT/scripts
+          npx -y @gltf-transform/cli optimize split.glb TINY_RC_GODOT/assets/models/car_monster.glb --simplify true --simplify-ratio 0.03 --simplify-error 0.001 --texture-size 1024
+          ls -lh TINY_RC_GODOT/assets/models/
+      - name: Make Godot project
+        run: |
+          cat > TINY_RC_GODOT/project.godot <<'EOF'
+          config_version=5
+          [application]
+          config/name="Tiny RC"
+          run/main_scene="res://scenes/main.tscn"
+          [rendering]
+          renderer/rendering_method="mobile"
+          EOF
+          cat > TINY_RC_GODOT/scenes/main.tscn <<'EOF'
+          [gd_scene load_steps=2 format=3]
+          [ext_resource type="Script" path="res://scripts/main.gd" id="1"]
+          [node name="Main" type="Node3D"]
+          script = ExtResource("1")
+          EOF
+          cat > TINY_RC_GODOT/scripts/main.gd <<'EOF'
+          extends Node3D
+          var wheels = []
+          func _ready():
+              var sun = DirectionalLight3D.new()
+              sun.rotation_degrees = Vector3(-50, -30, 0)
+              sun.shadow_enabled = true
+              add_child(sun)
+              var cam = Camera3D.new()
+              cam.position = Vector3(4, 3, 5)
+              add_child(cam)
+              cam.look_at(Vector3.ZERO)
+              var ground = MeshInstance3D.new()
+              var plane = PlaneMesh.new()
+              plane.size = Vector2(20, 20)
+              ground.mesh = plane
+              add_child(ground)
+              var car = load("res://assets/models/car_monster.glb").instantiate()
+              car.scale = Vector3.ONE * 1.26
+              car.position.y = 0.83
+              car.rotation_degrees.y = 90
+              add_child(car)
+              for n in ["Wheel_FL","Wheel_FR","Wheel_RL","Wheel_RR"]:
+                  var w = car.find_child(n, true, false)
+                  if w: wheels.append(w)
+              print("Wheels found: ", wheels.size())
+          func _process(delta):
+              for w in wheels:
+                  w.rotate_z(-6.0 * delta)
+          EOF
+          zip -r TINY_RC_GODOT.zip TINY_RC_GODOT
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TINY_RC_GODOT
+          path: TINY_RC_GODOT.zip
